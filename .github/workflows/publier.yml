@@ -1,0 +1,55 @@
+# gitdrop-workflow v2 (ne pas retirer cette ligne)
+name: Publier une release
+
+on:
+  repository_dispatch:
+    types: [publier-release]
+
+permissions:
+  contents: write
+
+jobs:
+  publier:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Reconstituer les fichiers et publier
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          lire() { jq -r "$1" "$GITHUB_EVENT_PATH"; }
+
+          TAG=$(lire '.client_payload.tag')
+          TITRE=$(lire '.client_payload.title')
+          CIBLE=$(lire '.client_payload.target // ""')
+          [[ "$TAG" != -* ]] && git check-ref-format "refs/tags/$TAG" || { echo "Tag invalide"; exit 1; }
+          lire '.client_payload.notes // ""' > notes.md
+
+          mkdir sortie
+          nombre=$(lire '.client_payload.files | length')
+          for ((i = 0; i < nombre; i++)); do
+            nom=$(lire ".client_payload.files[$i].name")
+            taille=$(lire ".client_payload.files[$i].size")
+            [[ "$nom" =~ ^[A-Za-z0-9_+][A-Za-z0-9._+-]*$ ]] || { echo "Nom de fichier refusé"; exit 1; }
+            for sha in $(lire ".client_payload.files[$i].parts[]"); do
+              [[ "$sha" =~ ^[0-9a-f]{40,64}$ ]] || { echo "Identifiant invalide"; exit 1; }
+              curl -fsS --retry 3 -o morceau \
+                -H "Authorization: Bearer $GH_TOKEN" \
+                -H "Accept: application/vnd.github.raw+json" \
+                "https://api.github.com/repos/$GH_REPO/git/blobs/$sha"
+              cat morceau >> "sortie/$nom"
+            done
+            [[ "$(stat -c %s "sortie/$nom")" == "$taille" ]] || { echo "Fichier incomplet : $nom"; exit 1; }
+          done
+
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            # La release existe : on ajoute les fichiers (remplace ceux de même nom)
+            gh release upload "$TAG" sortie/* --clobber
+          else
+            options=()
+            if [[ "$(lire '.client_payload.prerelease')" == "true" ]]; then options+=(--prerelease); fi
+            if [[ "$(lire '.client_payload.draft')" == "true" ]]; then options+=(--draft); fi
+            if [[ -n "$CIBLE" ]]; then options+=(--target "$CIBLE"); fi
+            gh release create "$TAG" sortie/* --title "$TITRE" --notes-file notes.md "${options[@]}"
+          fi
